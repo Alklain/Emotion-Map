@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>DEAM Emotion Map</title>
+<style>
+    html, body { margin:0; height:100%; overflow:hidden; font-family: Arial, sans-serif; }
+    #plot { position:absolute; inset:0; display:block; cursor:crosshair; }
+    #panel {
+        position:absolute; top:12px; left:12px; width:300px;
+        background:rgba(255,255,255,.92); border-radius:10px;
+        padding:12px 14px; box-shadow:0 2px 10px rgba(0,0,0,.2); font-size:13px;
+    }
+    #panel h3 { margin:6px 0 4px; font-size:14px; }
+    .row { display:flex; justify-content:space-between; padding:4px 6px;
+           border-radius:6px; cursor:pointer; }
+    .row:hover, .row.active { background:#ffe9a8; }
+    .row.user { font-weight:bold; }
+    #upload { margin-top:8px; }
+    #hint { color:#666; margin-top:6px; }
+    #zoomctl { position:absolute; top:12px; right:12px; display:flex; flex-direction:column; gap:4px; }
+    #zoomctl button { width:38px; height:34px; font-size:17px; cursor:pointer;
+                      background:rgba(255,255,255,.92); border:1px solid #bbb;
+                      border-radius:8px; box-shadow:0 1px 4px rgba(0,0,0,.15); }
+    #zoomctl button:hover { background:#ffe9a8; }
+</style>
+</head>
+<body>
+<canvas id="plot"></canvas>
+
+<div id="panel">
+    <h3>Emotion Map (DEAM)</h3>
+    <div id="status">Загрузка данных…</div>
+    <div id="top5"></div>
+    <audio id="audio" controls style="width:100%; margin-top:8px"></audio>
+    <input id="upload" type="file" accept="audio/*">
+    <div id="hint">Клик — ближайшая песня. Рамка левой кнопкой — зум,
+         правой — сдвиг, колесо — плавный зум.</div>
+</div>
+
+<div id="zoomctl">
+    <button id="zin"    title="Приблизить">+</button>
+    <button id="zout"   title="Отдалить">−</button>
+    <button id="zreset" title="Сброс вида">⟳</button>
+</div>
+
+<script>
+const cv = document.getElementById('plot');
+const ctx = cv.getContext('2d');
+const audio = document.getElementById('audio');
+const statusEl = document.getElementById('status');
+
+const V_MIN = 1, V_MAX = 9;      // границы плоскости VA
+const SCALE_MIN = 12, SCALE_MAX = 1200;
+let W, H;
+let view = { cx: 5, cy: 5, scale: 70 };   // центр и пикселей на единицу VA
+
+let points = [];                  // [{id, title, valence, arousal, user}]
+let highlight = [];               // id подсвеченных (топ-5)
+let selected = null;              // объект текущей играющей точки
+
+function resize() {
+    W = cv.width  = innerWidth;
+    H = cv.height = innerHeight;
+    draw();
+}
+addEventListener('resize', resize);
+
+const w2s = (v, a) => [W/2 + (v - view.cx) * view.scale,
+                       H/2 - (a - view.cy) * view.scale];
+const s2w = (x, y) => [view.cx + (x - W/2) / view.scale,
+                       view.cy - (y - H/2) / view.scale];
+
+// Зум вокруг точки экрана (x, y), у которой мировые координаты (wx, wy)
+function zoomAt(x, y, wx, wy, newScale) {
+    view.scale = newScale;
+    view.cx = wx - (x - W/2) / newScale;
+    view.cy = wy - (H/2 - y) / newScale;
+    draw();
+}
+function zoomCenter(k) {
+    const s = Math.min(SCALE_MAX, Math.max(SCALE_MIN, view.scale * k));
+    view.scale = s;          // центр экрана остаётся на месте по построению
+    draw();
+}
+
+function draw() {
+    ctx.clearRect(0, 0, W, H);
+
+    // Квадранты (цвет + подпись). Разделение на 5 — середина шкалы DEAM.
+    const quad = [
+        { x0:5, x1:V_MAX, y0:5, y1:V_MAX, c:'rgba(255,190,60,.20)',  t:'Счастье / восторг' },
+        { x0:V_MIN, x1:5, y0:5, y1:V_MAX, c:'rgba(230,80,80,.18)',   t:'Напряжение / злость' },
+        { x0:5, x1:V_MAX, y0:V_MIN, y1:5, c:'rgba(90,180,90,.18)',   t:'Спокойствие' },
+        { x0:V_MIN, x1:5, y0:V_MIN, y1:5, c:'rgba(90,120,220,.18)',  t:'Грусть / уныние' },
+    ];
+    for (const q of quad) {
+        const [x0, y0] = w2s(q.x0, q.y1);
+        const [x1, y1] = w2s(q.x1, q.y0);
+        ctx.fillStyle = q.c;
+        ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+        const [tx, ty] = w2s((q.x0 + q.x1) / 2, (q.y0 + q.y1) / 2);
+        ctx.fillStyle = 'rgba(0,0,0,.45)';
+        ctx.font = '14px Arial';
+        ctx.textAlign = 'center';
+        ctx.fillText(q.t, tx, ty);
+    }
+
+    // Сетка с адаптивным шагом
+    const step = view.scale > 220 ? 0.5 : view.scale > 55 ? 1 : 2;
+    ctx.strokeStyle = 'rgba(0,0,0,.10)';
+    ctx.lineWidth = 1;
+    for (let v = Math.ceil((view.cx - W/2/view.scale) / step) * step;
+             v <= view.cx + W/2/view.scale; v += step) {
+        const [x] = w2s(v, 0);
+        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+    }
+    for (let a = Math.ceil((view.cy - H/2/view.scale) / step) * step;
+             a <= view.cy + H/2/view.scale; a += step) {
+        const [, y] = w2s(0, a);
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+    }
+
+    // Оси
+    const [ax, ay] = w2s(0, 0);
+    ctx.strokeStyle = 'rgba(0,0,0,.55)'; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(ax, 0); ctx.lineTo(ax, H); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, ay); ctx.lineTo(W, ay); ctx.stroke();
+
+    // Точки
+    for (const p of points) {
+        const [x, y] = w2s(p.valence, p.arousal);
+        const hot = highlight.includes(p.id);
+        const isSel = selected !== null && p.id === selected.id;
+        if (hot) {
+            ctx.beginPath(); ctx.arc(x, y, 11, 0, Math.PI*2);
+            ctx.strokeStyle = p.user ? '#d62728' : '#e69500';
+            ctx.lineWidth = 3; ctx.stroke();
+        }
+        ctx.beginPath(); ctx.arc(x, y, p.user ? 6 : 4, 0, Math.PI*2);
+        ctx.fillStyle = p.user ? '#d62728' : (isSel ? '#ff7f0e' : '#444');
+        ctx.fill();
+        if (isSel || (hot && points.length < 2000)) {
+            ctx.fillStyle = '#222'; ctx.font = '12px Arial'; ctx.textAlign = 'left';
+            ctx.fillText(p.title.slice(0, 40), x + 12, y - 8);
+        }
+    }
+
+    // Рамка выделения (в процессе растягивания)
+    if (selRect) {
+        const [x0, y0] = w2s(Math.min(selRect.v0, selRect.v1),
+                             Math.max(selRect.a0, selRect.a1));
+        const [x1, y1] = w2s(Math.max(selRect.v0, selRect.v1),
+                             Math.min(selRect.a0, selRect.a1));
+        ctx.fillStyle = 'rgba(255,255,255,.15)';
+        ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+        ctx.strokeStyle = '#fff';
+        ctx.setLineDash([6, 4]);
+        ctx.lineWidth = 2;
+        ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+        ctx.setLineDash([]);
+    }
+}
+
+// --- рамка / панорама / клик ---
+let drag = null;       // {mode:'zoom'|'pan', lastX, lastY, start:[x,y]}
+let selRect = null;    // рамка в мировых координатах {v0,a0,v1,a1}
+
+cv.addEventListener('contextmenu', e => e.preventDefault());
+
+cv.addEventListener('wheel', e => {
+    e.preventDefault();
+    const [wx, wy] = s2w(e.offsetX, e.offsetY);   // точка ПОД КУРСОРОМ до зума
+    const f = e.deltaY < 0 ? 1.15 : 1/1.15;
+    const s = Math.min(SCALE_MAX, Math.max(SCALE_MIN, view.scale * f));
+    zoomAt(e.offsetX, e.offsetY, wx, wy, s);
+}, { passive:false });
+
+cv.addEventListener('pointerdown', e => {
+    if (e.button !== 0 && e.button !== 2) return;
+    drag = { mode: e.button === 0 ? 'zoom' : 'pan',
+             lastX: e.clientX, lastY: e.clientY,
+             start: [e.offsetX, e.offsetY] };
+    if (e.button === 0) {
+        const [v, a] = s2w(e.offsetX, e.offsetY);
+        selRect = { v0: v, a0: a, v1: v, a1: a };
+    }
+    cv.setPointerCapture(e.pointerId);
+});
+
+cv.addEventListener('pointermove', e => {
+    if (!drag) return;
+    if (drag.mode === 'pan') {
+        view.cx -= (e.clientX - drag.lastX) / view.scale;
+        view.cy += (e.clientY - drag.lastY) / view.scale;
+        drag.lastX = e.clientX; drag.lastY = e.clientY;
+        draw();
+    } else {
+        const [v, a] = s2w(e.offsetX, e.offsetY);
+        selRect.v1 = v; selRect.a1 = a;
+        draw();
+    }
+});
+
+cv.addEventListener('pointerup', e => {
+    if (!drag) return;
+    const d = drag; drag = null;
+
+    if (d.mode === 'pan') return;
+
+    const dx = e.offsetX - d.start[0], dy = e.offsetY - d.start[1];
+    if (Math.hypot(dx, dy) < 6) {             // это клик, а не рамка
+        selRect = null;
+        handleClick(e.offsetX, e.offsetY);
+        return;
+    }
+    // Зум к выделенному фрагменту: вписываем прямоугольник в окно
+    const v0 = Math.min(selRect.v0, selRect.v1), v1 = Math.max(selRect.v0, selRect.v1);
+    const a0 = Math.min(selRect.a0, selRect.a1), a1 = Math.max(selRect.a0, selRect.a1);
+    selRect = null;
+    const w = Math.max(v1 - v0, 1e-3), h = Math.max(a1 - a0, 1e-3);
+    const s = Math.min(W / w, H / h);          // вписать с сохранением пропорций
+    view.scale = Math.min(SCALE_MAX, Math.max(SCALE_MIN, s));
+    view.cx = (v0 + v1) / 2;
+    view.cy = (a0 + a1) / 2;
+    draw();
+});
+
+document.getElementById('zin').onclick    = () => zoomCenter(1.4);
+document.getElementById('zout').onclick   = () => zoomCenter(1/1.4);
+document.getElementById('zreset').onclick = () => {
+    view = { cx: 5, cy: 5, scale: Math.min(W, H) / 10.5 };
+    draw();
+};
+
+// --- локальный поиск ближайших (все точки уже на клиенте) ---
+function nearestK(v, a, k = 5, excludeId = null) {
+    return points
+        .filter(p => p.id !== excludeId)
+        .map(p => ({ ...p, distance: Math.hypot(p.valence - v, p.arousal - a) }))
+        .sort((x, y) => x.distance - y.distance)
+        .slice(0, k);
+}
+
+function handleClick(x, y) {
+    const [v, a] = s2w(x, y);
+    statusEl.textContent = `Клик: valence ${v.toFixed(2)}, arousal ${a.toFixed(2)}`;
+    const list = nearestK(v, a);
+    highlight = list.map(p => p.id);
+    play(list[0]);
+    renderList(list, list[0]);
+}
+
+function play(p) {
+    selected = p;
+    audio.src = p.user ? `/audio/user/${p.id}` : `/audio/deam/${p.id}`;
+    audio.play().catch(() => {});
+    draw();
+}
+
+function renderList(list, active) {
+    const el = document.getElementById('top5');
+    el.innerHTML = '<h3>Ближайшие 5</h3>' + list.map((p, i) => `
+        <div class="row ${p.user ? 'user' : ''} ${p === active ? 'active' : ''}"
+             data-i="${i}">
+            <span>${p.title.slice(0, 34)}</span>
+            <span>${p.distance.toFixed(2)}</span>
+        </div>`).join('');
+    el.querySelectorAll('.row').forEach(row =>
+        row.onclick = () => {
+            const p = list[+row.dataset.i];
+            highlight = list.map(x => x.id);
+            play(p);
+            renderList(list, p);
+        });
+    draw();
+}
+
+// --- загрузка своей песни ---
+document.getElementById('upload').addEventListener('change', async e => {
+    const file = e.target.files[0];
+    if (!file) return;
+    statusEl.textContent = 'Анализирую трек…';
+    const fd = new FormData();
+    fd.append('file', file);
+    try {
+        const r = await fetch('/api/upload', { method: 'POST', body: fd });
+        const data = await r.json();
+        if (data.error) { statusEl.textContent = data.error; return; }
+
+        points.push(data.song);
+        const list = nearestK(data.song.valence, data.song.arousal, 5, data.song.id);
+        statusEl.textContent =
+            `${data.song.title}: valence ${data.song.valence.toFixed(2)}, ` +
+            `arousal ${data.song.arousal.toFixed(2)}`;
+        highlight = list.map(p => p.id);
+        selected = data.song;
+        audio.src = `/audio/user/${data.song.id}`;
+        audio.play().catch(() => {});
+        renderList(list, list[0]);
+        view.cx = data.song.valence; view.cy = data.song.arousal; view.scale = 140;
+        draw();
+    } catch (err) {
+        statusEl.textContent = 'Ошибка сети: ' + err;
+    }
+    e.target.value = '';
+});
+
+// --- старт ---
+async function init() {
+    resize();
+    try {
+        const r = await fetch('/api/songs');
+        if (!r.ok) throw new Error(`сервер ответил ${r.status}`);
+        points = await r.json();
+        statusEl.textContent = `Песен: ${points.length}. Кликайте по сетке.`;
+    } catch (err) {
+        statusEl.textContent =
+            'Не удалось загрузить песни: ' + err.message +
+            ' — открывайте http://127.0.0.1:5000, а не файл напрямую';
+    }
+    draw();
+}
+init();
+</script>
+</body>
+</html>
